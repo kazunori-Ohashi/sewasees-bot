@@ -1,0 +1,27 @@
+services:
+  bot:
+    image: sewasees-bot:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      STATE_DIR: /var/lib/sewasees-bot
+    volumes:
+      - bot-state:/var/lib/sewasees-bot
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  bot-state:
