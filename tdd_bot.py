@@ -16,9 +16,10 @@ import json
 import subprocess
 import mimetypes
 from typing import Optional, Tuple
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 from dotenv import load_dotenv
 import logging
+import html
 import smtplib
 from email.message import EmailMessage
 import uuid
@@ -30,6 +31,31 @@ import threading
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
+from mind_store import ThoughtStore
+from voice_thoughts import find_voice_attachment, handle_voice_thought
+
+# Load environment variables before deriving runtime paths/configuration.
+load_dotenv()
+
+# VPS/container deployments keep mutable data outside the application image.
+# Local development remains backward-compatible by defaulting to the project root.
+STATE_DIR = Path(os.getenv("STATE_DIR", ".")).expanduser()
+USER_SETTINGS_DIR = STATE_DIR / "data" / "user_settings"
+TEMP_FILES_DIR = STATE_DIR / "temp_files"
+CACHE_DIR = STATE_DIR / "cache"
+LOG_DIR = STATE_DIR / "logs"
+THOUGHTS_DIR = STATE_DIR / "thoughts"
+
+for runtime_dir in (USER_SETTINGS_DIR, TEMP_FILES_DIR, CACHE_DIR, LOG_DIR, THOUGHTS_DIR):
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+BOT_ID = os.getenv("BOT_ID", "tdd_bot")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+THOUGHT_REASONING_MODEL = os.getenv("THOUGHT_REASONING_MODEL", "gpt-5.4")
+THOUGHT_CODING_MODEL = os.getenv("THOUGHT_CODING_MODEL", "gpt-5.4-mini")
+OPENAI_TRANSCRIPTION_MODEL = os.getenv("OPENAI_TRANSCRIPTION_MODEL", "whisper-1")
+VOICE_SOURCE_MAX_BYTES = int(os.getenv("VOICE_SOURCE_MAX_MB", "100")) * 1024 * 1024
+DEBUG_FILE_LOG = os.getenv("DEBUG_FILE_LOG", "false").lower() in {"1", "true", "yes", "on"}
 
 # --- Persistent JSON-backed dict for cache ---
 class SyncDictJSON(dict):
@@ -96,14 +122,6 @@ async def send_email(recipient: str, subject: str, body: str, attachments: list[
 
     await asyncio.to_thread(_sync_send)
 
-# --- ユーザー設定ファイル管理ヘルパー ---
-USER_SETTINGS_DIR = Path("data/user_settings")
-TEMP_FILES_DIR = Path("temp_files")
-BOT_ID = os.getenv("BOT_ID", "default_bot")
-
-# 一時ファイル保存ディレクトリの作成
-TEMP_FILES_DIR.mkdir(exist_ok=True)
-
 def load_user_settings(user_id: str) -> dict:
     path = USER_SETTINGS_DIR / f"{user_id}.yaml"
     if not path.exists():
@@ -145,20 +163,23 @@ def cleanup_old_files():
                 except Exception as e:
                     logger.error(f"Failed to delete old temp file {file_path}: {e}")
 
-# 環境変数読み込み
-load_dotenv()
-
-# ログ設定
-logging.basicConfig(level=logging.INFO)
+# Log to stdout/stderr for Docker/systemd log collection.
+log_level = getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO)
+logging.basicConfig(
+    level=log_level,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 # INSERT デバッグ用ファイルログ (Discord API負荷なし)
 def debug_log_to_file(message: str):
     """DEBUG専用ファイルログ - Discord APIを使わない"""
+    if not DEBUG_FILE_LOG:
+        return
     try:
         from datetime import datetime
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open("debug_insert.log", "a", encoding="utf-8") as f:
+        with (LOG_DIR / "debug_insert.log").open("a", encoding="utf-8") as f:
             f.write(f"[{timestamp}] {message}\n")
             f.flush()
     except Exception as e:
@@ -190,6 +211,14 @@ def check_dependencies():
     discord_token = os.getenv('DISCORD_TOKEN')
     if not discord_token or discord_token == 'your_discord_bot_token_here':
         errors.append("DISCORD_TOKEN is not set in environment variables")
+
+    owner_user_id = os.getenv("OWNER_USER_ID", "")
+    if not owner_user_id.isdigit():
+        errors.append("OWNER_USER_ID must be set to your numeric Discord user ID")
+
+    guild_id = os.getenv("DISCORD_GUILD_ID", "")
+    if guild_id and not guild_id.isdigit():
+        errors.append("DISCORD_GUILD_ID must be a numeric Discord server ID")
     
     if errors:
         error_msg = "❌ Dependency check failed:\n" + "\n".join(f"  - {error}" for error in errors)
@@ -356,11 +385,11 @@ class UnsupportedFileType(Exception):
 
 # --- In-memory caches with asyncio locks for thread safety ---
 # Fixed: Replace SyncDictJSON with standard dicts + asyncio.Lock to prevent race conditions
-RATE_LIMIT_CACHE = SyncDictJSON.create("cache/rate_limit.json")  # Keep for rate limiting
+RATE_LIMIT_CACHE = SyncDictJSON.create(str(CACHE_DIR / "rate_limit.json"))  # Keep for rate limiting
 INSERT_MODE_CACHE = {}  # Simple dict with asyncio.Lock protection
 insert_cache_lock = None  # Will be initialized in main after event loop starts
 # --- Persistent cache for email history (resend_result) ---
-EMAIL_HISTORY_CACHE = SyncDictJSON.create("cache/email_history.json")
+EMAIL_HISTORY_CACHE = SyncDictJSON.create(str(CACHE_DIR / "email_history.json"))
 
 # --- リミット管理モジュール ---
 def limit_user(user_id: str, redis_client=None) -> bool:
@@ -614,6 +643,20 @@ class TDDCog(commands.Cog):
     """TDD BotのスラッシュコマンドCog"""
     def __init__(self, bot):
         self.bot = bot
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Allow slash commands only for the configured private Bot owner."""
+        if self.bot.is_owner_user(interaction.user):
+            return True
+
+        logger.warning("Rejected command from unauthorized Discord user %s", interaction.user.id)
+        message = "このBotは個人運用のため、所有者だけが利用できます。"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return False
+
     @discord.app_commands.command(name="insert", description="次の発言をマークダウン整形します")
     async def insert_command(self, interaction: discord.Interaction):
         """
@@ -743,8 +786,8 @@ class TDDCog(commands.Cog):
                 inline=False
             )
             embed.add_field(
-                name="🎤 リアクションで文字起こし",
-                value="音声・動画ファイルに 🎤 をリアクションでつけると自動で文字起こしします。",
+                name="🎙️ 音声で思考を記録",
+                value="音声メッセージを送るだけで、原音声を永久保存し、逐語記録・思考の核・発展方向を返します。\nBotの返答へ音声で返信すると、同じ思考の続きとして記録します。",
                 inline=False
             )
             embed.set_footer(text="開発中: 他にもコマンドを追加予定です！")
@@ -1488,12 +1531,19 @@ class TDDBot(commands.Bot):
         # 設定の読み込み
         self.daily_rate_limit = int(os.getenv('DAILY_RATE_LIMIT', '5'))
         self.premium_role_name = os.getenv('PREMIUM_ROLE_NAME', 'premium').lower()
+        owner_user_id = os.getenv("OWNER_USER_ID", "")
+        self.owner_user_id = int(owner_user_id) if owner_user_id.isdigit() else None
+        guild_id = os.getenv("DISCORD_GUILD_ID", "")
+        self.guild_id = int(guild_id) if guild_id.isdigit() else None
         self.moderator_channel_id = os.getenv('MODERATOR_CHANNEL_ID')
         if self.moderator_channel_id:
             self.moderator_channel_id = int(self.moderator_channel_id)
         
         # OpenAI設定
-        self.openai_client = OpenAI(api_key=os.getenv('OPENAI_API_KEY'))
+        self.openai_client = AsyncOpenAI(api_key=os.getenv('OPENAI_API_KEY'))
+        self.thought_store = ThoughtStore(THOUGHTS_DIR)
+        self.thought_locks = {}
+        self.thought_email_sender = self._send_thought_email
         
         # asyncio.Lock for INSERT_MODE_CACHE to prevent race conditions
         global insert_cache_lock
@@ -1502,9 +1552,82 @@ class TDDBot(commands.Bot):
         # Redis設定: Redisは使用せず、常にNone
         self.redis_client = None
         # insertモード管理用 (Redisベース)
+    async def _send_thought_email(
+        self,
+        *,
+        user_id: str | int,
+        thought_id: str,
+        title: str,
+        markdown: str,
+        attachment_path: Path,
+    ) -> str:
+        """Send a complete thought record without affecting archive success."""
+        user_id = str(user_id)
+        settings = load_user_settings(user_id)
+        email_dict = settings.get("verified", {}).get("email", {})
+        recipient = email_dict.get(BOT_ID)
+        if not recipient:
+            for fallback_id in ("tdd_bot", "default_bot", "sewasees_bot"):
+                if email_dict.get(fallback_id):
+                    recipient = email_dict[fallback_id]
+                    break
+        if not recipient or recipient == "your_email_recipient_here":
+            return "not_registered"
+
+        safe_title = title.strip() or "音声思考"
+        subject = f"[秘書Bot] {safe_title} ({thought_id})"
+        body = (
+            "<html><body>"
+            f"<h2>{html.escape(safe_title)}</h2>"
+            f"<p>思考ID: <code>{html.escape(thought_id)}</code></p>"
+            f"<pre style=\"white-space:pre-wrap;font-family:sans-serif\">{html.escape(markdown)}</pre>"
+            "</body></html>"
+        )
+        filename = f"{thought_id}.md"
+        attachments = [(filename, markdown.encode("utf-8"), "text/markdown")]
+        await send_email(recipient, subject, body, attachments)
+        EMAIL_HISTORY_CACHE[f"last_email:{user_id}:{BOT_ID}"] = {
+            "subject": subject,
+            "body": body,
+            "attachments": json.dumps([
+                {
+                    "filename": filename,
+                    "path": str(attachment_path),
+                    "mime_type": "text/markdown",
+                }
+            ]),
+        }
+        return "sent"
+
     async def on_message(self, message):
         # CRITICAL: Immediately filter out all bot messages to prevent feedback loops
         if message.author.bot or message.author == self.user:
+            return
+        if not self.is_owner_user(message.author):
+            logger.warning("Ignored message from unauthorized Discord user %s", message.author.id)
+            return
+
+        voice_attachment = find_voice_attachment(message)
+        if voice_attachment is not None:
+            try:
+                await handle_voice_thought(
+                    self,
+                    message,
+                    voice_attachment,
+                    reasoning_model=THOUGHT_REASONING_MODEL,
+                    coding_model=THOUGHT_CODING_MODEL,
+                    transcription_model=OPENAI_TRANSCRIPTION_MODEL,
+                    max_source_bytes=VOICE_SOURCE_MAX_BYTES,
+                )
+            except Exception:
+                logger.exception("Failed to preserve incoming voice thought")
+                try:
+                    await message.reply(
+                        "❌ 原音声を保存できませんでした。もう一度送信してください。",
+                        mention_author=False,
+                    )
+                except Exception:
+                    logger.exception("Failed to report voice preservation error")
             return
             
         user_id = str(message.author.id)
@@ -1568,13 +1691,13 @@ class TDDBot(commands.Bot):
             user_prompt = get_prompt('markdown_formatting', 'formatting_template', content=message.content)
             
             try:
-                response = self.openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                response = await self.openai_client.chat.completions.create(
+                    model=OPENAI_MODEL,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt}
                     ],
-                    max_tokens=1200,
+                    max_completion_tokens=1200,
                     temperature=0.5,
                     timeout=30
                 )
@@ -1755,31 +1878,13 @@ class TDDBot(commands.Bot):
         except Exception as e:
             logger.error(f"Failed to send moderator log: {e}")
     
+    def is_owner_user(self, user) -> bool:
+        """Return whether a Discord user is the configured private Bot owner."""
+        return self.owner_user_id is not None and getattr(user, "id", None) == self.owner_user_id
+
     def is_premium_user(self, member: discord.Member) -> bool:
-        """Premiumユーザーかどうかを判定（キャッシュ対応）"""
-        user_id = str(member.id)
-        
-        # キャッシュから権限情報を取得試行
-        cached_permissions = get_cached_user_permissions(user_id)
-        if cached_permissions is not None:
-            return cached_permissions.get('is_premium', False)
-        
-        # キャッシュミス: 実際の権限チェックを実行
-        # テスト用: 全ユーザーをPremiumとして扱う
-        is_premium = True
-        
-        # 本番環境では下記のコードを使用:
-        # if not member.roles:
-        #     is_premium = False
-        # else:
-        #     is_premium = any(role.name.lower() == self.premium_role_name for role in member.roles)
-        
-        # 結果をキャッシュに保存
-        permissions = {'is_premium': is_premium}
-        set_cached_user_permissions(user_id, permissions)
-        
-        debug_log_to_file(f"PREMIUM_CHECK: User {user_id}, Premium: {is_premium} (cached)")
-        return is_premium
+        """個人運用では、設定した所有者だけをPremiumとして扱う。"""
+        return self.is_owner_user(member)
     
     async def process_text_file(self, content: bytes, filename: str) -> str:
         """テキストファイルの処理"""
@@ -1809,7 +1914,7 @@ class TDDBot(commands.Bot):
                 raise ValueError("PDF appears to be empty or contains no extractable text")
             
             # 長すぎるテキストは制限
-            max_length = 8000  # GPT-4o-miniのトークン制限を考慮
+            max_length = 8000  # gpt-5.4-miniのトークン制限を考慮
             if len(text) > max_length:
                 text = text[:max_length] + "\n\n[テキストが長すぎるため切り詰められました]"
             
@@ -1831,7 +1936,7 @@ class TDDBot(commands.Bot):
                 client = OpenAI(timeout=60)  # Whisper API用に60秒タイムアウト
                 with open(path, 'rb') as audio_file:
                     transcript = client.audio.transcriptions.create(
-                        model="whisper-1",
+                        model=OPENAI_TRANSCRIPTION_MODEL,
                         file=audio_file
                     )
                 return transcript.text
@@ -1859,7 +1964,7 @@ class TDDBot(commands.Bot):
                         client = OpenAI(timeout=60)  # Whisper API用に60秒タイムアウト
                         with open(path, 'rb') as af:
                             transcript = client.audio.transcriptions.create(
-                                model="whisper-1",
+                                model=OPENAI_TRANSCRIPTION_MODEL,
                                 file=af
                             )
                         return transcript.text
@@ -1879,13 +1984,13 @@ class TDDBot(commands.Bot):
         system_prompt = get_prompt('summarization', 'system_prompt')
         user_prompt = get_prompt('summarization', 'tldr_template', content=content)
 
-        response = self.openai_client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = await self.openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            max_tokens=300,
+            max_completion_tokens=300,
             temperature=0.3,  # 要約は一貫性を重視
             timeout=30  # 30秒タイムアウト
         )
@@ -1893,18 +1998,18 @@ class TDDBot(commands.Bot):
         return response.choices[0].message.content
 
     async def generate_article(self, content: str, style: str = "prep") -> str:
-        """OpenAI GPT-4o-miniを使用してMarkdown記事を生成"""
+        """OpenAI gpt-5.4-miniを使用してMarkdown記事を生成"""
         # 外部YAMLからプロンプトテンプレートを取得
         system_prompt = get_prompt('article_generation', 'system_prompt')
         user_prompt = build_prompt(content, style)
 
-        response = self.openai_client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = await self.openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            max_tokens=2000,
+            max_completion_tokens=2000,
             temperature=0.7,
             timeout=30  # 30秒タイムアウト
         )
@@ -1915,6 +2020,9 @@ class TDDBot(commands.Bot):
         """🎤/❤️ リアクションで音声・動画処理 or ツイートプレビュー"""
         # Ignore reaction updates/removals – handle only actual ADD events
         if getattr(payload, "event_type", "REACTION_ADD") != "REACTION_ADD":
+            return
+        if self.owner_user_id is None or payload.user_id != self.owner_user_id:
+            logger.warning("Ignored reaction from unauthorized Discord user %s", payload.user_id)
             return
         # --- Heart Reaction for Tweet Preview ---
         if str(payload.emoji) == "❤️":
@@ -1975,13 +2083,13 @@ class TDDBot(commands.Bot):
                         system_prompt = get_prompt('tweet_generation', 'system_prompt')
                         user_prompt = get_prompt('tweet_generation', 'tweet_template', content=original_content)
                         
-                        response = self.openai_client.chat.completions.create(
-                            model="gpt-4o-mini",
+                        response = await self.openai_client.chat.completions.create(
+                            model=OPENAI_MODEL,
                             messages=[
                                 {"role": "system", "content": system_prompt},
                                 {"role": "user", "content": user_prompt}
                             ],
-                            max_tokens=160,
+                            max_completion_tokens=160,
                             temperature=0.7
                         )
                         candidate = response.choices[0].message.content.strip().replace('\n', ' ')
@@ -2125,11 +2233,20 @@ class TDDBot(commands.Bot):
         # デバッグ: 登録されたコマンドを確認
         logger.info(f"Commands in tree: {[cmd.name for cmd in self.tree.get_commands()]}")
 
-        # 2) Slash コマンド同期
+        # 2) Slash コマンド同期。個人運用では指定サーバーだけへ登録する。
         try:
-            # グローバル同期を試す
-            synced = await self.tree.sync()
-            logger.info(f"[setup_hook] Synced {len(synced)} global command(s)")
+            if self.guild_id:
+                guild = discord.Object(id=self.guild_id)
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                # Remove any globally registered commands left by older deployments.
+                self.tree.clear_commands(guild=None)
+                await self.tree.sync()
+                scope = f"guild {self.guild_id}"
+            else:
+                synced = await self.tree.sync()
+                scope = "global"
+            logger.info(f"[setup_hook] Synced {len(synced)} command(s) to {scope}")
             for cmd in synced:
                 logger.info(f"  - {cmd.name}")
         except Exception as e:

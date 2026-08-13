@@ -4,6 +4,16 @@ __pycache__/
 .DS_Store
 .cursor/
 _docs/
-.env .env
-tdd_bot_test.py
 .env
+tdd_bot_test.py
+*.log
+*.rej
+logs/
+state/
+cache/
+data/user_data/
+data/user_settings/
+temp_files/
+.payment_db.json
+.guild_config/
+rate.db
